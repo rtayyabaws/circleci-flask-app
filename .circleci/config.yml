@@ -1,8 +1,5 @@
 version: 2.1
 
-orbs:
-  aws-ecr: circleci/aws-ecr@9.3.0
-
 jobs:
   test:
     docker:
@@ -27,19 +24,51 @@ jobs:
           name: Run tests
           command: pytest -q
 
+  build_and_push:
+    docker:
+      - image: cimg/base:stable
+    environment:
+      # Make sure these are set in CircleCI Project Settings → Environment Variables:
+      # AWS_ACCESS_KEY_ID, AWS_SECRET_ACCESS_KEY, AWS_DEFAULT_REGION (e.g. us-east-1)
+      # AWS_ACCOUNT_ID (e.g. 205930609978), ECR_REPO (e.g. circleci-flask-apprunner)
+      DOCKER_BUILDKIT: "1"
+    steps:
+      - checkout
+      - setup_remote_docker
+      - run:
+          name: Install AWS CLI & deps
+          command: |
+            sudo apt-get update -y
+            sudo apt-get install -y awscli jq
+      - run:
+          name: Docker login to ECR
+          command: |
+            echo "Logging into ECR in $AWS_DEFAULT_REGION for $AWS_ACCOUNT_ID"
+            aws ecr get-login-password --region "$AWS_DEFAULT_REGION" \
+              | docker login --username AWS --password-stdin \
+                "${AWS_ACCOUNT_ID}.dkr.ecr.${AWS_DEFAULT_REGION}.amazonaws.com"
+      - run:
+          name: Build & push image (latest + commit SHA)
+          command: |
+            IMAGE_URI="${AWS_ACCOUNT_ID}.dkr.ecr.${AWS_DEFAULT_REGION}.amazonaws.com/${ECR_REPO}"
+            echo "IMAGE_URI=$IMAGE_URI"
+            docker build -t "${IMAGE_URI}:latest" -t "${IMAGE_URI}:${CIRCLE_SHA1}" .
+            docker push "${IMAGE_URI}:latest"
+            docker push "${IMAGE_URI}:${CIRCLE_SHA1}"
+
   smoke_test:
     docker:
       - image: cimg/base:stable
     environment:
       APP_RUNNER_SERVICE_NAME: circleci-flask-apprunner
-      AWS_DEFAULT_REGION: us-east-1   # keep in sync with your ECR/App Runner region
+      # Keep this in sync with your ECR/App Runner region
+      AWS_DEFAULT_REGION: us-east-1
     steps:
-      - checkout
       - run:
           name: Install AWS CLI + jq + curl
           command: |
             sudo apt-get update -y
-            sudo apt-get install -y jq curl
+            sudo apt-get install -y awscli jq curl
       - run:
           name: Get App Runner URL
           command: |
@@ -47,11 +76,11 @@ jobs:
               --region "${AWS_DEFAULT_REGION}" \
               --query "ServiceSummaryList[?ServiceName=='${APP_RUNNER_SERVICE_NAME}'].ServiceArn | [0]" \
               --output text)
-            echo "SERVICE_ARN=${SVC_ARN}" >> $BASH_ENV
             URL=$(aws apprunner describe-service \
               --region "${AWS_DEFAULT_REGION}" \
               --service-arn "${SVC_ARN}" \
               --query "Service.ServiceUrl" --output text)
+            echo "SERVICE_ARN=${SVC_ARN}" >> $BASH_ENV
             echo "APP_URL=https://${URL}" >> $BASH_ENV
             echo "App Runner URL: https://${URL}"
       - run:
@@ -83,30 +112,12 @@ workflows:
   ci:
     jobs:
       - test
-      - aws-ecr/build-and-push-image:
-          name: build_and_push
+      - build_and_push:
           requires:
             - test
-          repo: << pipeline.parameters.ecr_repo >>
-          tag: "latest,<< pipeline.parameters.commit_sha >>"
-          region: << pipeline.parameters.aws_region >>
-          dockerfile: Dockerfile
-          path: .
           filters:
             branches:
               only: main
-          extra-build-args: "--progress=plain"
       - smoke_test:
           requires:
             - build_and_push
-
-parameters:
-  aws_region:
-    type: string
-    default: "us-east-1"
-  ecr_repo:
-    type: string
-    default: "circleci-flask-apprunner"
-  commit_sha:
-    type: string
-    default: "<< pipeline.git.revision >>"
