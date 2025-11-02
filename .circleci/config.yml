@@ -1,12 +1,14 @@
 version: 2.1
 
+orbs:
+  aws-ecr: circleci/aws-ecr@9.3.0
+
 jobs:
   test:
     docker:
       - image: cimg/python:3.11
     steps:
       - checkout
-      # (Optional but recommended) Cache pip to speed up builds
       - restore_cache:
           keys:
             - v1-pip-{{ checksum "requirements.txt" }}
@@ -25,8 +27,86 @@ jobs:
           name: Run tests
           command: pytest -q
 
+  smoke_test:
+    docker:
+      - image: cimg/base:stable
+    environment:
+      APP_RUNNER_SERVICE_NAME: circleci-flask-apprunner
+      AWS_DEFAULT_REGION: us-east-1   # keep in sync with your ECR/App Runner region
+    steps:
+      - checkout
+      - run:
+          name: Install AWS CLI + jq + curl
+          command: |
+            sudo apt-get update -y
+            sudo apt-get install -y jq curl
+      - run:
+          name: Get App Runner URL
+          command: |
+            SVC_ARN=$(aws apprunner list-services \
+              --region "${AWS_DEFAULT_REGION}" \
+              --query "ServiceSummaryList[?ServiceName=='${APP_RUNNER_SERVICE_NAME}'].ServiceArn | [0]" \
+              --output text)
+            echo "SERVICE_ARN=${SVC_ARN}" >> $BASH_ENV
+            URL=$(aws apprunner describe-service \
+              --region "${AWS_DEFAULT_REGION}" \
+              --service-arn "${SVC_ARN}" \
+              --query "Service.ServiceUrl" --output text)
+            echo "APP_URL=https://${URL}" >> $BASH_ENV
+            echo "App Runner URL: https://${URL}"
+      - run:
+          name: Wait until service is RUNNING
+          command: |
+            source $BASH_ENV
+            for i in {1..30}; do
+              STATUS=$(aws apprunner describe-service \
+                --region "${AWS_DEFAULT_REGION}" \
+                --service-arn "${SERVICE_ARN}" \
+                --query "Service.Status" --output text)
+              echo "Current status: $STATUS"
+              if [ "$STATUS" = "RUNNING" ]; then
+                break
+              fi
+              sleep 10
+            done
+      - run:
+          name: Smoke test GET /
+          command: |
+            source $BASH_ENV
+            echo "Hitting: ${APP_URL}/"
+            HTTP_CODE=$(curl -s -o /dev/null -w "%{http_code}" "${APP_URL}/")
+            echo "HTTP_CODE=${HTTP_CODE}"
+            test "$HTTP_CODE" = "200"
+
 workflows:
   version: 2
   ci:
     jobs:
       - test
+      - aws-ecr/build-and-push-image:
+          name: build_and_push
+          requires:
+            - test
+          repo: << pipeline.parameters.ecr_repo >>
+          tag: "latest,<< pipeline.parameters.commit_sha >>"
+          region: << pipeline.parameters.aws_region >>
+          dockerfile: Dockerfile
+          path: .
+          filters:
+            branches:
+              only: main
+          extra-build-args: "--progress=plain"
+      - smoke_test:
+          requires:
+            - build_and_push
+
+parameters:
+  aws_region:
+    type: string
+    default: "us-east-1"
+  ecr_repo:
+    type: string
+    default: "circleci-flask-apprunner"
+  commit_sha:
+    type: string
+    default: "<< pipeline.git.revision >>"
